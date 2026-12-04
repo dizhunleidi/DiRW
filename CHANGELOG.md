@@ -3,6 +3,27 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式，
 版本号遵循语义化版本。
 
+## [3.10] - 2026-12-04
+
+### 新增
+
+- **PolarisRW 后端**：对接 polaris 驱动。`diRW/PolarisRW.hpp` 与其他后端一样 header-only。
+  协议常量、结构体、类型别名与 static_assert 原样保留；命令号、参数校验与错误码判断均未改动。
+  原有 SDK 的 `Kernel` / `Touch` / `DebugSession` 三个类壳不保留，逻辑铺平到两个 `diRW` 类中：
+  - `PolarisRW`：读写 / 断点 / 陀螺仪 / 触摸全部直接写在方法里，构造协议结构体后走 `ioctl(-1)`；
+    **驱动无系统级写命令，`writev` 恒返回 false**
+  - 附带功能：`probe` / `check_load` / `get_pid_by_cmdline`（按完整 cmdline 精确匹配）、
+    8 个断点方法、`gyro_set`、11 个触摸方法
+  - `PolarisDebug`：与 `PolarisRW` 同在 `PolarisRW.hpp`，会话 fd 直接在本类管理，
+    `DebugSession` 的方法逻辑原样铺入；返回值保留 int 语义（0 成功、负数 errno、`-EOVERFLOW`）；
+    不继承 `baseRW`
+- `example.cpp` 加 polaris 演示；header-only 方案无需改动 CMakeLists / Android.mk 的源文件列表
+- README 补 polaris 后端说明、API 参考与项目结构
+
+### 变更
+
+- `syscallRW.hpp` / `copyRW.hpp` / `tool.h`：`strtok` → `strtok_r`，消除 NDK 30 的过时警告
+
 ## [3.00] - 2026-09-13 pm
 
 ### 新增

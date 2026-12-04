@@ -11,6 +11,7 @@
  *   4. TGodRW    — TGod(DiDevice) 内核模块 via inet_ioctl（需要 root + KPM 模块）
  *   5. TwTRW     — TwT 内核驱动 via anon_inode ioctl（需要 root + 驱动）
  *   6. copyRW    — 直接 memcpy（仅同进程，免 root）
+ *   7. PolarisRW — polaris 驱动（ioctl(-1)，需要 root + 驱动）
  */
 
 #include <iostream>
@@ -23,6 +24,7 @@
 #include "TGodRW.hpp"
 #include "TwTRW.hpp"
 #include "copyRW.hpp"
+#include "PolarisRW.hpp"
 #include "tool.h"
 
 using namespace diRW;
@@ -426,6 +428,54 @@ static void demo_twtrw() {
 }
 
 // ============================================================
+//  9. PolarisRW — polaris 驱动（内核态无 fd，ioctl(-1) 通道）
+// ============================================================
+static void demo_polaris() {
+    cout << "\n========== 9. PolarisRW（polaris 驱动） ==========" << endl;
+
+    auto* rw = new PolarisRW(baseRW::PidMode::Private, getPID("com.example.target"));
+    if (!rw->isConnected()) {
+        cout << "[-] polaris 驱动未连接，跳过演示。" << endl;
+        AUTO_DELETE(rw);
+        return;
+    }
+
+    uintptr_t base = rw->get_module_base("libc.so");
+    cout << "[PolarisRW] libc.so 基址: 0x" << hex << base << dec << endl;
+
+    int value = 0;
+    if (rw->readv(base, &value, sizeof(value)))
+        cout << "[PolarisRW] 读取成功: " << value << endl;
+    else
+        cout << "[PolarisRW] 读取失败" << endl;
+
+    // polaris 只提供读，writev 恒返回 false
+    cout << "[PolarisRW] writev 返回: "
+         << (rw->writev(base, &value, sizeof(value)) ? "true" : "false") << endl;
+
+    // 断点：Backend / BreakpointType 沿用 polaris 定义
+    // rw->bp_install(polaris::Backend::Hardware, addr, polaris::BreakpointType::ReadWrite, 4);
+    // rw->bp_remove_all(polaris::Backend::Hardware);
+
+    // 陀螺仪 / 触摸
+    // rw->gyro_set(true, 1.0f, 0.0f, 0.0f);
+    // polaris::TouchScreen screen;
+    // rw->touch_display(screen);
+    // rw->touch_bind(screen);
+    // rw->touch_down(0, 500, 800);
+    // rw->touch_up(0);
+
+    // 调试会话单独成类，返回值沿用 SDK 的 int 语义（0 成功 / 负数 errno）
+    PolarisDebug dbg;
+    polaris::DebugCapabilities caps;
+    if (PolarisDebug::snapshot_capabilities(polaris::Backend::Hardware, caps) == 0)
+        cout << "[PolarisDebug] 快照能力获取成功" << endl;
+
+    AUTO_DELETE(rw);
+    cout << "===============================================" << endl;
+}
+
+// ============================================================
 //  主函数
 // ============================================================
 int main() {
@@ -443,6 +493,7 @@ int main() {
     demo_copyRW();
     demo_tgodrw();
     demo_twtrw();
+    demo_polaris();
 
     cout << "\n===== 演示结束 =====" << endl;
     return 0;

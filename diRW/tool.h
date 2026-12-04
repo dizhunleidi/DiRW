@@ -48,7 +48,8 @@ unsigned long get_module_base(int pid, const char *module_name)
 		{
 			if (strstr(line, module_name))
 			{
-				pch = strtok(line, "-");
+				char *saveptr = nullptr;
+				pch = strtok_r(line, "-", &saveptr);
 				addr = strtoul(pch, NULL, 16);
 				if (addr == 0x8000)
 					addr = 0;

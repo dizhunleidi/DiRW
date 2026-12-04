@@ -72,7 +72,8 @@ inline uintptr_t copyRW::get_module_base(const char* name) {
     if (fp != NULL) {
         while (fgets(line, sizeof(line), fp)) {
             if (strstr(line, name)) {
-                pch = strtok(line, "-");
+                char *saveptr = nullptr;
+                pch = strtok_r(line, "-", &saveptr);
                 addr = strtoul(pch, NULL, 16);
                 if (addr == 0x8000)
                     addr = 0;

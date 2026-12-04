@@ -2,7 +2,7 @@
 
 **Android 进程内存读写库（多后端架构）**
 
-diRW 是一个 C++17 编写的 Android 进程内存读写库。通过统一的抽象接口提供了 **6 种后端实现**，切换后端无需改动业务代码。
+diRW 是一个 C++17 编写的 Android 进程内存读写库。通过统一的抽象接口提供了 **7 种后端实现**，切换后端无需改动业务代码。
 
 ---
 
@@ -16,7 +16,7 @@ diRW 是一个 C++17 编写的 Android 进程内存读写库。通过统一的�
 ## 特性
 
 - **统一 API** — 所有后端继承自 `baseRW`，提供相同的 `readv` / `writev` 接口
-- **6 种后端** — syscall、memcpy、QX11 驱动、RT 驱动、TGod 内核模块、TwT 驱动
+- **7 种后端** — syscall、memcpy、QX11 驱动、RT 驱动、TGod 内核模块、TwT 驱动、polaris 驱动
 - **连接状态** — 所有后端统一维护 `connected` 标志，对接失败不退出进程，用 `isConnected()` 查询
 - **线程安全标志** — 全局 PID 与 TGod 读模式均为 `std::atomic`，多线程切换立即可见
 - **PID 模式** — 全局模式（共享 PID）和私有模式（各自独立 PID）
@@ -48,9 +48,10 @@ diRW 是一个 C++17 编写的 Android 进程内存读写库。通过统一的�
 | **RtRW** | 需要 | Rt 驱动 | 跨进程/同进程 | 快 | 通过 `ioctl` 与 RT 内核驱动通信 |
 | **TGodRW** | 需要 | TGod 模块 (KPM) | 跨进程/同进程 | 快/中等 | 通过 inet socket 的 `ioctl` 与内核模块通信；支持无缓存读取 |
 | **TwTRW** | 需要 | TwT 驱动 | 跨进程/同进程 | 快 | fd 由驱动的 reboot 魔数分支下发（anon_inode），`ioctl` 通信；附带触摸/陀螺仪/硬件断点 |
+| **PolarisRW** | 需要 | polaris 驱动 | 跨进程/同进程 | 快 | 无状态客户端，`ioctl(-1)` 通信；附带断点/陀螺仪/触摸/调试会话。**只提供读，无系统级写命令** |
 
 **推荐：** `syscallRW` 是最通用的后端，但跨 UID 读其他应用在 Android 4.5+ 同样需要 root；
-读不到时换内核驱动后端（TGodRW/Qx11RW/RtRW/TwTRW）。
+读不到时换内核驱动后端（TGodRW/Qx11RW/RtRW/TwTRW/PolarisRW）。
 
 ---
 
@@ -111,6 +112,7 @@ android {
 // #include "RtRW.hpp"      // Rt 内核驱动
 // #include "TGodRW.hpp"    // TGod 内核模块（KPM）
 // #include "TwTRW.hpp"     // TwT 内核驱动
+// #include "PolarisRW.hpp" // polaris 驱动（内含协议定义、PolarisRW 与 PolarisDebug）
 
 using namespace diRW;
 ```
@@ -250,7 +252,58 @@ rw->bp_uninst(handle);
 
 断点还支持命中瞬间自动修改寄存器（`bp_inst` 传 `TwtRegBatch`，或事后 `bp_set_reg`/`bp_set_pc`/`bp_set_vreg_float` 等），详见 `TwTRW.hpp`。
 
-### 9. 工具函数（tool.h）
+### 9. PolarisRW — polaris 驱动（只提供读）
+
+polaris 驱动是无状态客户端，通过 `ioctl(-1)` 通信，不需要设备节点和 fd。需要 root + 驱动已加载。
+
+```cpp
+#include "PolarisRW.hpp"
+using namespace diRW;
+
+auto* rw = new PolarisRW(baseRW::PidMode::Private, getPID("com.example.app"));
+if (!rw->isConnected()) { /* 驱动未加载或无 root */ }
+
+// 读 / 取模块基址（与其他后端一致）
+uintptr_t base = rw->get_module_base("libc.so");
+int value = rw->getDword(base + 0x1234);
+
+// 写：polaris 驱动没有系统级写命令，writev 恒返回 false
+bool ok = rw->writeFloat(addr, 1.0f);   // 永远 false
+
+// 按完整 cmdline 精确匹配取 PID（不是按包名）
+pid_t pid = rw->get_pid_by_cmdline("com.example.app");
+
+// 断点：Backend / BreakpointType 沿用 polaris 定义
+rw->bp_install(polaris::Backend::Hardware, addr, polaris::BreakpointType::ReadWrite, 4);
+rw->bp_remove_all(polaris::Backend::Hardware);
+
+// 陀螺仪 / 触摸
+rw->gyro_set(true, 1.0f, 0.0f, 0.0f);
+polaris::TouchScreen screen;
+rw->touch_display(screen);
+rw->touch_bind(screen);
+rw->touch_down(0, 500, 800);
+rw->touch_up(0);
+```
+
+调试会话单独成类 `PolarisDebug`，与 `PolarisRW` 在同一个头文件里，会话 fd 由本类管理。其方法沿用驱动协议的 int 返回值语义（0 成功、负数 errno、`-EOVERFLOW` 表示事件丢失），不继承 `baseRW`：
+
+```cpp
+PolarisDebug dbg;
+polaris::DebugCapabilities caps;
+if (PolarisDebug::snapshot_capabilities(polaris::Backend::Hardware, caps) == 0) {
+    dbg.open(pid);
+    polaris::DebugEvent event;
+    if (dbg.wait_event(event) == 0) {
+        polaris::Registers regs;
+        dbg.get_registers(event, regs);
+        dbg.continue_event(event);
+    }
+    dbg.close();
+}
+```
+
+### 10. 工具函数（tool.h）
 
 ```cpp
 int pid = getPID("com.example.app");                    // 包名 → PID
@@ -394,6 +447,34 @@ int val = rw->getDword(0x12345678);
 | `setGlobalMod(mode)` | `void`（静态） | 设置全局读模式 |
 | `getGlobalMod()` | `ReadMode`（静态） | 获取全局读模式 |
 
+### PolarisRW / PolarisDebug 专属（均在 `PolarisRW.hpp`）
+
+`PolarisRW` 的 `readv` / `get_module_base` / 类型读取方法与其它后端一致；**`writev` 恒返回 false**（驱动无系统级写命令）。构造时用 `check_load()` 决定 `connected`，方法内不检查连接状态，直接走 `ioctl(-1)` 并按 0/非 0 转成 bool。`Backend` / `BreakpointType` / `TouchScreen` 等类型定义在 `polaris` 命名空间。
+
+| 方法 | 返回 | 说明 |
+|------|------|------|
+| `probe()` | `int` | 探测驱动是否加载 |
+| `check_load()` | `bool` | `probe() == 0` |
+| `get_pid_by_cmdline(name)` | `pid_t` | 按完整 cmdline 精确匹配取 PID |
+| `bp_install(backend, addr, type, len)` | `bool` | 装断点，`Backend`/`BreakpointType` 沿用 polaris 定义 |
+| `bp_update` / `bp_remove` / `bp_remove_all` | `bool` | 断点开关与卸载 |
+| `bp_get_regs` / `bp_get_vregs` | `bool` | 读命中快照的通用/浮点寄存器 |
+| `bp_set_regs` / `bp_set_vregs` | `bool` | 命中时排队写寄存器 |
+| `gyro_set(enable, x, y, z, mask)` | `bool` | 陀螺仪控制 |
+| `touch_display(screen)` | `bool` | 读屏幕尺寸（解析 `dumpsys input`） |
+| `touch_bind` / `touch_down` / `touch_move` / `touch_up` | `bool` | 触摸绑定与注入（含带属性重载） |
+| `touch_status` / `touch_release_all` / `touch_unbind` | `bool` | 触摸状态与释放 |
+
+`PolarisDebug`（不继承 `baseRW`，会话 fd 由本类管理，返回值沿用驱动的 int 语义）：
+
+| 方法 | 说明 |
+|------|------|
+| `snapshot_capabilities(backend, out)` | 静态，取快照能力 |
+| `open` / `close` / `native_handle` / `capabilities` | 会话生命周期 |
+| `install` / `remove` | 会话内断点 |
+| `wait_event` / `continue_event` / `single_step` | 事件等待与推进 |
+| `get_registers` / `set_registers` / `read_memory` / `write_memory` | 暂停态下的寄存器与内存访问 |
+
 ### TwTRW 专属
 
 | 方法 | 返回 | 说明 |
@@ -434,7 +515,8 @@ DiRW/                        # 仓库根（原 jni/ 目录）
     ├── Qx11RW.hpp           # 后端：QX11 内核驱动
     ├── RtRW.hpp             # 后端：Rt 内核驱动
     ├── TGodRW.hpp           # 后端：TGod 内核模块（DiDevice.kpm）
-    └── TwTRW.hpp            # 后端：TwT 内核驱动（anon_inode ioctl）
+    ├── TwTRW.hpp            # 后端：TwT 内核驱动（anon_inode ioctl）
+    └── PolarisRW.hpp        # 后端：polaris 驱动（协议定义 + PolarisRW + PolarisDebug）
 ```
 
 ---
