@@ -3,6 +3,15 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式，
 版本号遵循语义化版本。
 
+## [3.02] - 2026-12-07
+
+### 变更
+
+- **PolarisRW 命名空间对齐**：参考 `TGodRW.hpp`，移除独立的 `polaris` / `polaris::protocol` 和 `diRW::proto`，将协议结构、常量、辅助函数及公开类型统一放入 `diRW`，并使用 `Polaris` 专属前缀，避免与其他后端名称冲突。
+- **源码兼容性**：旧的 `polaris::Backend`、`polaris::TouchScreen` 等类型改为 `diRW::PolarisBackend`、`diRW::PolarisTouchScreen`；协议名称也已调整，升级时需修改旧引用并重新编译。常用类型对照见 README。
+- **协议行为保持不变**：驱动命令值、结构体字段布局、ABI 断言、方法及返回值语义保持不变；同步更新示例与文档。
+- **后端对接规范**：README 补充命名空间、协议 ABI、接口和资源管理要求，以及可编译的后端骨架与检查步骤。
+
 ## [3.01] - 2026-12-04
 
 ### 新增

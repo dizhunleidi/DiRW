@@ -34,7 +34,7 @@ diRW 是一个 C++17 编写的 Android 进程内存读写库。通过统一的�
 - Android NDK r17+（推荐 r20 或更高）
 - 目标 API：**Android 8.0+ (API 26)**
 - ABI：`arm64-v8a`
-- Root 权限：跨进程读写其他应用时，`syscallRW` 与驱动后端（`Qx11RW`、`RtRW`、`TGodRW`、`TwTRW`）都需要 root；仅 `copyRW`（同进程）完全免 root
+- Root 权限：跨进程读写其他应用时，`syscallRW` 与驱动后端（`Qx11RW`、`RtRW`、`TGodRW`、`TwTRW`、`PolarisRW`）都需要 root；仅 `copyRW`（同进程）完全免 root
 
 ---
 
@@ -273,13 +273,13 @@ bool ok = rw->writeFloat(addr, 1.0f);   // 永远 false
 // 按完整 cmdline 精确匹配取 PID（不是按包名）
 pid_t pid = rw->get_pid_by_cmdline("com.example.app");
 
-// 断点：Backend / BreakpointType 沿用 polaris 定义
-rw->bp_install(polaris::Backend::Hardware, addr, polaris::BreakpointType::ReadWrite, 4);
-rw->bp_remove_all(polaris::Backend::Hardware);
+// 断点：Polaris 类型与其他后端一样位于 diRW 命名空间
+rw->bp_install(PolarisBackend::Hardware, addr, PolarisBreakpointType::ReadWrite, 4);
+rw->bp_remove_all(PolarisBackend::Hardware);
 
 // 陀螺仪 / 触摸
 rw->gyro_set(true, 1.0f, 0.0f, 0.0f);
-polaris::TouchScreen screen;
+PolarisTouchScreen screen;
 rw->touch_display(screen);
 rw->touch_bind(screen);
 rw->touch_down(0, 500, 800);
@@ -290,18 +290,33 @@ rw->touch_up(0);
 
 ```cpp
 PolarisDebug dbg;
-polaris::DebugCapabilities caps;
-if (PolarisDebug::snapshot_capabilities(polaris::Backend::Hardware, caps) == 0) {
+PolarisDebugCapabilities caps;
+if (PolarisDebug::snapshot_capabilities(PolarisBackend::Hardware, caps) == 0) {
     dbg.open(pid);
-    polaris::DebugEvent event;
+    PolarisDebugEvent event;
     if (dbg.wait_event(event) == 0) {
-        polaris::Registers regs;
+        PolarisRegisters regs;
         dbg.get_registers(event, regs);
         dbg.continue_event(event);
     }
     dbg.close();
 }
 ```
+
+**从 3.01 升级到 3.02：** Polaris 类型、协议结构和常量统一放在 `diRW` 命名空间，并加上 `Polaris` 前缀。旧的 `polaris` / `polaris::protocol` 以及 `diRW::proto` 命名空间不再提供；使用旧名称的代码需要修改后重新编译。以下是常用公开类型的对应关系（未使用 `using namespace diRW;` 时，新名称需加 `diRW::` 前缀）：
+
+| 3.01 类型 | 3.02 类型 |
+|------|------|
+| `polaris::Backend` | `diRW::PolarisBackend` |
+| `polaris::BreakpointType` | `diRW::PolarisBreakpointType` |
+| `polaris::Registers` | `diRW::PolarisRegisters` |
+| `polaris::VectorRegisters` | `diRW::PolarisVectorRegisters` |
+| `polaris::GeneralWrite` / `polaris::VectorWrite` | `diRW::PolarisGeneralWrite` / `diRW::PolarisVectorWrite` |
+| `polaris::DebugEvent` / `polaris::DebugCapabilities` | `diRW::PolarisDebugEvent` / `diRW::PolarisDebugCapabilities` |
+| `polaris::DebugSessionOptions` | `diRW::PolarisDebugSessionOptions` |
+| `polaris::TouchScreen` / `polaris::TouchAttributes` / `polaris::TouchStatus` | `diRW::PolarisTouchScreen` / `diRW::PolarisTouchAttributes` / `diRW::PolarisTouchStatus` |
+
+协议常量同样加前缀，例如 `polaris::protocol::OP_CMD_READ_MEM` 改为 `diRW::Polaris_OP_CMD_READ_MEM`，`polaris::DBG_GP_X(0)` 改为 `diRW::Polaris_DBG_GP_X(0)`；协议结构如 `polaris::protocol::COPY_MEMORY` 改为 `diRW::PolarisCopyMemory`。完整名称见 `PolarisRW.hpp`。命令值、协议字段布局和方法行为保持不变。
 
 ### 10. 工具函数（tool.h）
 
@@ -314,98 +329,159 @@ uintptr_t base = get_module_base(pid, "libc.so");       // PID + 模块名 → �
 
 ## 添加自定义后端
 
-diRW 设计为易于扩展。只要继承 `baseRW` 并实现三个纯虚函数，就能接入你自己的内存读写方式。
+新后端参考 `diRW/TGodRW.hpp` 的组织方式，继承 `baseRW`，保留驱动实际协议，并向调用方提供统一的读写接口。下面的规则用于后续新增后端；具体通信方式、命令号和成功条件仍以所对接的驱动为准。
 
-### 步骤
+### 1. 文件、命名空间和命名
 
-1. 创建一个新的 `.hpp` 文件，继承 `baseRW`
-2. 构造成功时把继承来的 `connected` 置为 `true`
-3. 实现以下三个虚函数：
+- 在 `diRW/` 下创建 `<驱动名>RW.hpp`，使用唯一的头文件保护宏，例如 `DIRW_MYDRIVERRW_H`。显式包含 `baseRW.hpp` 和本文件用到的系统头文件。
+- 后端类、协议结构体、常量、枚举及辅助函数统一放在 `namespace diRW` 内，参考 `TGodRW.hpp`；不要为单个驱动再创建独立的全局或嵌套命名空间，也不要在头文件使用 `using namespace`。
+- 给驱动专属名称加前缀，避免多个后端同时包含时冲突。例如 `TGodCopyMemory`、`TGodGetBASE`、`TGod_READ_MEM`，或者 `PolarisCopyMemory`、`PolarisBackend`、`Polaris_OP_CMD_READ_MEM`；不要直接使用 `CopyMemory`、`Backend`、`READ_MEM` 等通用名称。
+- 类声明放在前面，类外实现放在同一个头文件中并标记 `inline`；类内定义的方法本身为 inline。头文件中的共享变量、常量和辅助函数也要满足 C++17 多翻译单元的定义规则，可按用途使用 `inline`、`inline constexpr` 或 `inline static`。
+- 命名与格式尽量和 `TGodRW.hpp` 一致：后端类命名为 `<驱动名>RW`，采用四空格缩进、大括号另起一行，并在协议定义处注明对应的驱动协议来源。
 
-| 纯虚函数 | 说明 |
-|---------|------|
-| `bool readv(uintptr_t addr, void* buf, size_t size)` | 从目标进程 `addr` 读取 `size` 字节到 `buf` |
-| `bool writev(uintptr_t addr, void* buf, size_t size)` | 向目标进程 `addr` 写入 `size` 字节 |
-| `uintptr_t get_module_base(const char* name)` | 返回目标进程中 `name` 模块的加载基址 |
+### 2. 必须实现的接口
 
-### 完整示例
+构造函数接收 `PidMode mode, int tpid = 0`，并透传给 `baseRW(mode, tpid)`。实现下面三个纯虚函数，签名需与基类一致：
 
-下面是一个真实的自定义后端模板：
+| 方法 | 返回 | 要求 |
+|------|------|------|
+| `readv(uintptr_t addr, void *buffer, size_t size)` | `bool` | 按驱动协议从目标地址读取到调用方缓冲区 |
+| `writev(uintptr_t addr, void *buffer, size_t size)` | `bool` | 按驱动协议将调用方缓冲区写入目标地址 |
+| `get_module_base(const char *name)` | `uintptr_t` | 返回模块基址，失败或不支持时返回 `0` |
+
+`readv` 和 `writev` 的成功条件必须依据驱动协议判断：有的驱动以 `0` 表示成功，有的返回实际传输字节数。对部分传输，应按驱动约定处理并在文档中说明；新后端建议只有请求完整完成时才返回 `true`。驱动没有写入能力时，`writev` 应明确返回 `false`，并在 README 中说明，参考 `PolarisRW`。
+
+`baseRW` 提供的部分类型读取方法不向调用方返回 `readv` 的成功状态；需要区分读取失败和实际数值时，应直接检查 `readv` 的返回值。`get_module_base` 可使用驱动提供的查询接口；驱动不支持时，可自行解析 `/proc/<pid>/maps`，或明确返回 `0`。`TGodRW::get_module_base` 使用的是驱动接口。
+
+### 3. PID、连接状态和资源
+
+- **PID 作用域**：后端每次执行目标进程操作时通过 protected 方法 `getPid()` 获取 PID，不要另外缓存一份 PID。`Private` 使用实例自己的 PID；`Global` 使用所有全局模式后端共享的 PID，可通过 `baseRW::setGlobalPid()` 修改。构造 `Global` 实例时传入正数 `tpid` 会更新这个共享 PID。
+- **连接状态**：`connected` 默认为 `false`；完成驱动要求的连接或握手后才设为 `true`。失败时保持 `false`，由调用方通过 `isConnected()` 判断，不要在构造失败时退出进程。具体方法是否还需检查状态，由驱动通信方式决定。
+- **句柄所有权**：需要 fd 时先初始化为 `-1`，仅关闭本实例持有的有效 fd；`0` 也是有效 fd，检查应使用 `fd >= 0`。析构时释放资源，避免失败路径泄漏。持有独占 fd 的类应禁止复制，或正确实现资源转移，避免重复关闭；无状态驱动则不必强行创建 fd。
+- **并发状态**：实例级状态与全局共享状态要明确区分；对跨线程共享的标志使用适当的同步。仅同步独立标志时可参考 `TGodRW` 的 `std::atomic` 和 `memory_order_relaxed`，涉及其他关联数据时需使用与实际同步关系相匹配的机制。
+
+### 4. 驱动协议与 ABI
+
+- 从驱动提供的协议头或参考客户端核对通信通道、握手、命令号、参数校验和错误码；不要套用其他驱动的成功判断。
+- 请求结构体可以重命名以加驱动前缀，但字段顺序、类型、宽度、对齐、指针含义、保留字段和命令值必须与驱动端一致。已有协议中的 `pid_t`、`size_t`、`uintptr_t` 和指针宽度也要按目标 ABI 核对；不要为了改名擅自修改布局。
+- 请求先做值初始化，再填写驱动要求的字段；按协议处理名称长度和保留字段。必要时依据**实际驱动协议**用 `static_assert(sizeof(...))` 和 `offsetof(...)` 校验结构大小、关键字段偏移。
+- 如果驱动还有断点、触摸、陀螺仪等功能，在对应后端增加专属方法和带前缀的类型，记录参数、返回值及限制。若某能力有独立会话与资源生命周期，可以参考 `PolarisDebug` 单独成类。
+
+### 5. 可编译的后端骨架
+
+下面是文件结构示例，保存为 `diRW/MyDriverRW.hpp`。**它不是已对接的驱动**：结构体和断言仅用于展示格式，连接和三个接口仍需按真实协议实现；当前 `isConnected()` 始终为 `false`。
 
 ```cpp
-// File: jni/diRW/myCustomRW.hpp
+#ifndef DIRW_MYDRIVERRW_H
+#define DIRW_MYDRIVERRW_H
+
 #include "baseRW.hpp"
+#include <cstddef>
+#include <cstdint>
+#include <sys/types.h>
 #include <unistd.h>
-#include <sys/fcntl.h>
 
-namespace diRW {
+namespace diRW
+{
+    // 示例字段和布局：对接时必须替换为实际驱动协议。
+    struct MyDriverCopyMemory
+    {
+        pid_t pid;
+        uintptr_t addr;
+        void *buffer;
+        size_t size;
+    };
 
-class myCustomRW : public baseRW {
-public:
-    // 构造时传入目标PID
-    myCustomRW(PidMode mode, int tpid = 0) : baseRW(mode, tpid) {
-        // 在这里初始化你的驱动连接或资源
-        fd = open("/dev/your_driver", O_RDWR);
-        if (fd > 0)
-            connected = true;   // 对接失败不退出进程，置好状态让调用方查询
+    // 示例只针对 arm64；这些数值不是其他驱动的通用 ABI。
+    static_assert(sizeof(void *) == 8, "MyDriver 示例需要 64 位用户态");
+    static_assert(sizeof(MyDriverCopyMemory) == 32);
+    static_assert(offsetof(MyDriverCopyMemory, buffer) == 16);
+
+    class MyDriverRW : public baseRW
+    {
+    public:
+        MyDriverRW(PidMode mode, int tpid = 0);
+        ~MyDriverRW() override;
+        MyDriverRW(const MyDriverRW &) = delete;
+        MyDriverRW &operator=(const MyDriverRW &) = delete;
+
+        bool readv(uintptr_t addr, void *buffer, size_t size) override;
+        bool writev(uintptr_t addr, void *buffer, size_t size) override;
+        uintptr_t get_module_base(const char *name) override;
+
+    private:
+        int fd = -1; // 仅为需要持有 fd 的驱动示例
+    };
+
+    // --- inline implementations ---
+
+    inline MyDriverRW::MyDriverRW(PidMode mode, int tpid) : baseRW(mode, tpid)
+    {
+        // TODO: 按驱动协议获取 fd 并完成握手。
+        // 只有真正连接成功后才设置 connected = true。
     }
 
-    ~myCustomRW() override {
-        if (fd > 0) close(fd);
+    inline MyDriverRW::~MyDriverRW()
+    {
+        if (fd >= 0)
+            ::close(fd);
     }
 
-    // 1. 内存读取
-    bool readv(uintptr_t addr, void* buffer, size_t size) override {
+    inline bool MyDriverRW::readv(uintptr_t addr, void *buffer, size_t size)
+    {
         if (!connected)
             return false;
-        YourStruct s { getPid(), addr, buffer, size };
-        return ioctl(fd, YOUR_READ_CMD, &s) == 0;
+        MyDriverCopyMemory request{getPid(), addr, buffer, size};
+        (void)request; // TODO: 发送驱动读取请求，按协议判断结果。
+        return false;
     }
 
-    // 2. 内存写入
-    bool writev(uintptr_t addr, void* buffer, size_t size) override {
+    inline bool MyDriverRW::writev(uintptr_t addr, void *buffer, size_t size)
+    {
         if (!connected)
             return false;
-        YourStruct s { getPid(), addr, buffer, size };
-        return ioctl(fd, YOUR_WRITE_CMD, &s) == 0;
+        MyDriverCopyMemory request{getPid(), addr, buffer, size};
+        (void)request; // TODO: 发送驱动写入请求，按协议判断结果。
+        return false;
     }
 
-    // 3. 获取模块基址
-    uintptr_t get_module_base(const char* name) override {
-        // 方式A：通过驱动获取
-        // ModuleInfo m { getPid(), name };
-        // ioctl(fd, YOUR_MODULE_CMD, &m);
-        // return m.base;
-
-        // 方式B：直接解析 /proc/<pid>/maps（参考 TGodRW::get_module_base 的实现）
-        ...
+    inline uintptr_t MyDriverRW::get_module_base(const char *name)
+    {
+        if (!connected || name == nullptr)
+            return 0;
+        // TODO: 使用 getPid() 和 name 查询模块基址；失败返回 0。
+        return 0;
     }
-
-private:
-    int fd = -1;
-};
-
 } // namespace diRW
+
+#endif
 ```
 
-### 使用自定义后端
+连接和协议实现完成后，使用方式与其他后端一致：
 
 ```cpp
-#include "myCustomRW.hpp"
-using namespace diRW;
+#include "MyDriverRW.hpp"
 
-auto* rw = new myCustomRW(baseRW::PidMode::Private, getPID("com.example.app"));
-int val = rw->getDword(0x12345678);
+int main()
+{
+    int pid = 1234; // 替换为目标进程 PID
+    diRW::MyDriverRW rw(diRW::baseRW::PidMode::Private, pid);
+    if (!rw.isConnected())
+        return 1;
+
+    int value = 0;
+    if (!rw.readv(0x12345678, &value, sizeof(value)))
+        return 1;
+    return 0;
+}
 ```
 
-### 扩展时需要注意
+### 6. 对接完成后的检查
 
-- **`getPid()`** — 在子类中用这个 protected 方法获取当前 PID，不要直接访问 PID 成员
-- **`connected`** — 继承来的 protected 成员，默认 `false`；构造成功时置 `true`，调用方通过 `isConnected()` 查询。不要在对接失败时 `exit()` 进程
-- **模块基址** — 基类不提供 `/proc/pid/maps` 解析，驱动不支持取基址的话参考 `TGodRW::get_module_base` 自己解析
-- **构造函数** — 必须透传 `PidMode` 和 `tpid` 给 `baseRW(mode, tpid)`
-- **资源释放** — 在析构函数中关闭驱动句柄等资源
-- **线程安全** — 若后端有类级全局标志（如读模式），用 `std::atomic` 并配 `relaxed` 序，参考 `TGodRW::globalMod`
+1. 将新头文件与现有后端同时包含，确认名称无冲突；从多个源文件包含新头文件并链接，确认没有重复定义。
+2. 按本 README 的 Android NDK 编译方式构建，核对目标 ABI、协议常量、结构体大小及关键字段偏移。
+3. 在可控测试进程和专用测试缓冲区验证连接成功与失败、PID 的 `Global` / `Private` 模式、读取、写入、模块基址和资源释放；同时检查不支持的操作及驱动返回错误的情况。
+4. 在 `example.cpp` 添加用法，并同步更新 README 的后端对比、权限要求、API、限制和项目结构，以及 `CHANGELOG.md`。纯头文件后端无需加入构建脚本的源文件列表；如果新增 `.cpp` 等源文件，还需同步更新实际使用的构建配置。
 
 ---
 
@@ -449,14 +525,14 @@ int val = rw->getDword(0x12345678);
 
 ### PolarisRW / PolarisDebug 专属（均在 `PolarisRW.hpp`）
 
-`PolarisRW` 的 `readv` / `get_module_base` / 类型读取方法与其它后端一致；**`writev` 恒返回 false**（驱动无系统级写命令）。构造时用 `check_load()` 决定 `connected`，方法内不检查连接状态，直接走 `ioctl(-1)` 并按 0/非 0 转成 bool。`Backend` / `BreakpointType` / `TouchScreen` 等类型定义在 `polaris` 命名空间。
+`PolarisRW` 的 `readv` / `get_module_base` / 类型读取方法与其它后端一致；**`writev` 恒返回 false**（驱动无系统级写命令）。构造时用 `check_load()` 决定 `connected`，方法内不检查连接状态，直接走 `ioctl(-1)` 并按 0/非 0 转成 bool。`PolarisBackend` / `PolarisBreakpointType` / `PolarisTouchScreen` 等类型均定义在 `diRW` 命名空间。
 
 | 方法 | 返回 | 说明 |
 |------|------|------|
 | `probe()` | `int` | 探测驱动是否加载 |
 | `check_load()` | `bool` | `probe() == 0` |
 | `get_pid_by_cmdline(name)` | `pid_t` | 按完整 cmdline 精确匹配取 PID |
-| `bp_install(backend, addr, type, len)` | `bool` | 装断点，`Backend`/`BreakpointType` 沿用 polaris 定义 |
+| `bp_install(backend, addr, type, len)` | `bool` | 装断点，使用 `PolarisBackend` / `PolarisBreakpointType` |
 | `bp_update` / `bp_remove` / `bp_remove_all` | `bool` | 断点开关与卸载 |
 | `bp_get_regs` / `bp_get_vregs` | `bool` | 读命中快照的通用/浮点寄存器 |
 | `bp_set_regs` / `bp_set_vregs` | `bool` | 命中时排队写寄存器 |

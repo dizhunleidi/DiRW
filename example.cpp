@@ -453,13 +453,13 @@ static void demo_polaris() {
     cout << "[PolarisRW] writev 返回: "
          << (rw->writev(base, &value, sizeof(value)) ? "true" : "false") << endl;
 
-    // 断点：Backend / BreakpointType 沿用 polaris 定义
-    // rw->bp_install(polaris::Backend::Hardware, addr, polaris::BreakpointType::ReadWrite, 4);
-    // rw->bp_remove_all(polaris::Backend::Hardware);
+    // 断点：使用 diRW 命名空间下的 Polaris 专属类型
+    // rw->bp_install(PolarisBackend::Hardware, addr, PolarisBreakpointType::ReadWrite, 4);
+    // rw->bp_remove_all(PolarisBackend::Hardware);
 
     // 陀螺仪 / 触摸
     // rw->gyro_set(true, 1.0f, 0.0f, 0.0f);
-    // polaris::TouchScreen screen;
+    // PolarisTouchScreen screen;
     // rw->touch_display(screen);
     // rw->touch_bind(screen);
     // rw->touch_down(0, 500, 800);
@@ -467,8 +467,8 @@ static void demo_polaris() {
 
     // 调试会话单独成类，返回值沿用 SDK 的 int 语义（0 成功 / 负数 errno）
     PolarisDebug dbg;
-    polaris::DebugCapabilities caps;
-    if (PolarisDebug::snapshot_capabilities(polaris::Backend::Hardware, caps) == 0)
+    PolarisDebugCapabilities caps;
+    if (PolarisDebug::snapshot_capabilities(PolarisBackend::Hardware, caps) == 0)
         cout << "[PolarisDebug] 快照能力获取成功" << endl;
 
     AUTO_DELETE(rw);
